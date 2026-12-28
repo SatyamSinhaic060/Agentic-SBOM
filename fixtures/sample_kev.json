@@ -1,0 +1,14 @@
+{
+  "catalogVersion": "2026.12.01",
+  "vulnerabilities": [
+    {
+      "cveID": "CVE-2023-32681",
+      "vendorProject": "psf",
+      "product": "requests",
+      "vulnerabilityName": "Requests Unintended Leak of Proxy-Authorization Header",
+      "dateAdded": "2023-06-01",
+      "knownRansomwareCampaignUse": "Unknown",
+      "notes": "Verify whether Session.resolve_redirects is reachable from app entrypoints."
+    }
+  ]
+}

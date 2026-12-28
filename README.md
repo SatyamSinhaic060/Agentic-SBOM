@@ -1,0 +1,199 @@
+# Agentic-SBOM
+
+Security-hardened, serverless-containerized RAG AI agent for supply-chain and Software Bill of Materials (SBOM) reachability analysis. Designed around zero-trust boundaries, deterministic scanning and AST tooling, tenant-scoped LangGraph orchestration, human-in-the-loop (HITL) approval gates, tamper-evident/redacted audit trails, and AWS SSM / IMDSv2 infrastructure hardening (`ap-southeast-2`).
+
+## Table of Contents
+
+- [Architecture & Trust Boundaries](#architecture--trust-boundaries)
+- [Repository Layout](#repository-layout)
+- [Security Controls & Red-Team Coverage](#security-controls--red-team-coverage)
+- [Local Setup & Verification](#local-setup--verification)
+- [Running with Docker Compose](#running-with-docker-compose)
+- [CLI Reference & End-to-End Walkthrough](#cli-reference--end-to-end-walkthrough)
+- [Audit Log Schema](#audit-log-schema)
+- [Evaluation (`promptfoo`)](#evaluation-promptfoo)
+- [AWS Infrastructure & Deployment (`infra/main.tf`)](#aws-infrastructure--deployment-inframaintf)
+- [Portfolio Evidence & Troubleshooting](#portfolio-evidence--troubleshooting)
+
+## Architecture & Trust Boundaries
+
+- **API & SSE Streaming (`src/api/main.py`)**: FastAPI service exposing:
+  - `GET /healthz`
+  - `POST /v1/ingest/sbom`
+  - `POST /v1/ingest/advisories`
+  - `POST /v1/runs/stream` (Server-Sent Events)
+  - `POST /v1/runs/{thread_id}/resume`
+  - `GET /v1/runs/{thread_id}/audit`
+  Uses bearer-token authentication and derives `tenant_id` scope server-side rather than trusting client-supplied tenant headers.
+- **Ingestion & Validation (`src/ingestion/cyclonedx.py`)**: CycloneDX 1.6 Pydantic validation, `sha256` content hashing, size caps, and path/symlink traversal guards rooted at `ALLOWED_WORKSPACE_ROOT`.
+- **Deterministic Tooling (`src/tools/`)**:
+  - `scanners.py`: Sandboxed Syft/Grype wrappers (`shell=False`, allowlisted arguments, timeouts, bounded paths).
+  - `reachability.py`: Python AST import and call-graph reachability analyzer emitting `Finding`-compatible records.
+- **Orchestration & HITL (`src/graph/`)**:
+  - `state.py`: Typed workflow state, findings, idempotency keys, and audit event structures.
+  - `workflow.py`: LangGraph pipeline (`start` → `retrieve_advisories` → `analyze_reachability` → `synthesize` → `hitl_gate` → `apply_action`) with tenant-scoped checkpointing, per-node tool allowlists, and `interrupt()` gates before mutating VEX state.
+- **LLM & Pre-LLM Redaction (`src/llm/provider.py`, redactor)**: `google-genai` primary client with an Ollama fallback seam; strips secrets, tokens, credentials, and sensitive hostnames before external LLM calls.
+- **CLI (`src/cli.py`)**: `sbom-cli` supporting `health`, `ingest-sbom`, `stream-run`, `resume-run`, and `audit`.
+
+## Repository Layout
+
+```text
+├── .agents/AGENTS.md          # Agent operating rules and security invariants
+├── SPEC.md                    # API, state, checkpointing, and workflow contract
+├── Makefile                   # Local lint, type, test, secret scan, and Terraform targets
+├── pyproject.toml             # Dependencies, ruff, mypy, and pytest marker config
+├── .env.example               # Environment template (copy locally to .env; never commit)
+├── .gitignore                 # Ignores .env, .venv/, .terraform/, *.tfstate*, *.sqlite
+├── promptfooconfig.yaml       # Grounding and prompt-injection evaluation config
+├── fixtures/                  # Sample CycloneDX SBOM and KEV advisory fixtures
+├── src/
+│   ├── api/                   # FastAPI routes, auth, SSE streaming, audit endpoints
+│   ├── graph/                 # LangGraph state, workflow, HITL gates, checkpointer
+│   ├── ingestion/             # CycloneDX 1.6 parser and path-traversal guards
+│   ├── llm/                   # Provider abstraction and redaction layer
+│   ├── tools/                 # Sandboxed scanners and AST reachability analyzer
+│   └── cli.py                 # CLI entrypoint (sbom-cli)
+├── tests/
+│   ├── test_slice1.py         # Ingestion and validation tests
+│   ├── test_slice2.py         # Tooling and redaction tests
+│   ├── test_slice3.py         # Graph, HITL interrupt/resume, and API tests
+│   ├── test_audit_schema.py   # Required audit fields and secret-redaction tests
+│   └── security/
+│       └── test_redteam.py    # pytest -m security_redteam suite
+└── infra/
+    ├── Dockerfile             # Hardened Python 3.11-slim non-root container image
+    ├── docker-compose.yml     # Local hardened runtime (read-only FS, cap_drop, loopback)
+    └── main.tf                # Terraform config (ap-southeast-2, SSM, IMDSv2)
+```
+
+## Security Controls & Red-Team Coverage
+
+- **Authentication & Tenant Isolation**: Unauthenticated requests return `401`/`403` (`Missing or invalid bearer token`); checkpoints and audit trails are scoped per tenant.
+- **Filesystem & Supply-Chain Guards**: Rejects path traversal, symlinks escaping `ALLOWED_WORKSPACE_ROOT`, oversized payloads, and shell injection (`shell=False`).
+- **HITL Idempotency**: State-changing VEX updates pause at `hitl_gate` with an idempotency key and require explicit `approve` / `reject` / `modify` before `apply_action`.
+- **Automated Red-Team Suite (`tests/security/test_redteam.py`)**: Marked `security_redteam`, covering indirect prompt injection in RAG/SBOM fields, VEX/SBOM poisoning, SSRF, path traversal, metadata-filter injection, and cross-tenant audit/checkpoint isolation.
+
+## Local Setup & Verification
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env
+
+# Static analysis, typing, and tests
+.venv/bin/ruff check .
+.venv/bin/mypy src
+.venv/bin/pytest -m "not security_redteam"
+.venv/bin/pytest -m security_redteam
+
+# Terraform formatting and validation (no backend state required)
+terraform -chdir=infra init -backend=false
+terraform -chdir=infra fmt -check
+terraform -chdir=infra validate
+
+# Secret scanning
+gitleaks detect --source . --no-git
+gitleaks protect --staged
+```
+
+## Running with Docker Compose
+
+`.env.example` is only a template—copy it to `.env` before starting Compose (`.env` stays gitignored):
+
+```bash
+cp .env.example .env
+docker compose -f infra/docker-compose.yml up --build
+```
+
+Container hardening in `infra/docker-compose.yml`:
+
+- Bound to loopback `127.0.0.1:8000`
+- Non-root user (`UID 10001`)
+- `read_only: true` root filesystem
+- `cap_drop: [ALL]` and `security_opt: [no-new-privileges:true]`
+- `noexec` `/tmp` tmpfs and read-only fixtures mount
+
+To inspect status from another shell, always pass `-f infra/docker-compose.yml`:
+
+```bash
+docker compose -f infra/docker-compose.yml ps
+```
+
+## CLI Reference & End-to-End Walkthrough
+
+Note that `--base-url` and `--timeout` are **top-level** options before the subcommand:
+
+```bash
+# 1. Health check (GET /healthz returns {"status":"ok"}; root / returns 404)
+curl -s [http://127.0.0.1:8000/healthz](http://127.0.0.1:8000/healthz)
+.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) health
+
+# 2. Ingest sample CycloneDX 1.6 SBOM
+.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) ingest-sbom \
+  --workspace-root "$(pwd)" \
+  --token "dev-tenant-token" \
+  fixtures/sample_sbom.cdx.json
+
+# 3. Stream a run (pauses at hitl_gate with a thread_id and idempotency_key)
+.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) stream-run \
+  --sbom-id <sbom_id> \
+  --query "Identify reachable vulnerable dependencies and KEV impact" \
+  --token "dev-tenant-token"
+
+# 4. Resume at the HITL gate (approve | reject | modify)
+.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) resume-run \
+  --decision approve \
+  --token "dev-tenant-token" \
+  <thread_id>
+
+# 5. Fetch the redacted audit log
+.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) audit \
+  --token "dev-tenant-token" \
+  <thread_id>
+```
+
+## Audit Log Schema
+
+Every event in `GET /v1/runs/{thread_id}/audit` includes:
+
+- `timestamp` (UTC ISO-8601)
+- `request_id`
+- `tenant_id`
+- `node` and `action`
+- `tool_name`
+- `policy_decision` (`allow`, `interrupt`, etc.)
+- `latency_ms`
+- `retrieved_doc_ids_and_hashes`
+- `payload` (redacted; no raw secrets)
+
+## Evaluation (`promptfoo`)
+
+Run offline/local or free-tier grounding and prompt-injection checks using `promptfooconfig.yaml`:
+
+```bash
+npx promptfoo eval
+```
+
+## AWS Infrastructure & Deployment (`infra/main.tf`)
+
+Deploying to AWS hosts and hardens the existing application rather than adding new agent logic:
+
+- **Region**: `ap-southeast-2`
+- **Identity & Access**: References an existing SSM instance profile (`data "aws_iam_instance_profile" "ssm_profile"` named `"Terraform"`) with no SSH keys (`key_name` omitted).
+- **Metadata Hardening**: Enforces IMDSv2 (`http_tokens = "required"`, hop limit `1`).
+- **What still belongs outside `infra/main.tf` for a live rollout**: ECR image build/push, SSM Parameter Store / Secrets Manager injection for runtime credentials, private networking/VPC inputs, CloudWatch log retention, and teardown automation.
+
+```bash
+aws sts get-caller-identity
+export AWS_REGION=ap-southeast-2
+terraform -chdir=infra plan
+# terraform -chdir=infra apply   # only after reviewing plan & wiring container artifacts
+```
+
+## Portfolio Evidence & Troubleshooting
+
+- **`{"detail":"Not Found"}` on `/`**: Expected when no landing page route is registered; use `/healthz` or `/openapi.json`.
+- **`{"detail":"Missing or invalid bearer token"}`**: Expected auth enforcement; pass `--token`.
+- **`gitleaks` false positives**: Replace synthetic test tokens (such as JWT-shaped fixtures in tests) with non-matching test values or scoped `.gitleaksignore` entries, and verify `.env` is ignored via `git check-ignore -v .env`.
+- **Verified baseline (local WSL2 + Docker)**: `ruff` clean, `mypy` clean (15 source files), `pytest -m "not security_redteam"` (19 passed), `pytest -m security_redteam` (4 passed), Terraform `fmt -check` & `validate` passing, and end-to-end CLI `ingest-sbom` → `stream-run` → `resume-run` → `audit` verified against `http://127.0.0.1:8000`.

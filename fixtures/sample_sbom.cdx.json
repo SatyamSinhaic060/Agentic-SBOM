@@ -1,0 +1,39 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-28T00:00:00Z",
+    "component": {
+      "bom-ref": "app-root",
+      "type": "application",
+      "name": "sbom-analyst-demo",
+      "version": "0.1.0"
+    }
+  },
+  "components": [
+    {
+      "bom-ref": "pkg-requests",
+      "type": "library",
+      "name": "requests",
+      "version": "2.31.0",
+      "purl": "pkg:pypi/requests@2.31.0"
+    }
+  ],
+  "dependencies": [
+    { "ref": "app-root", "dependsOn": ["pkg-requests"] }
+  ],
+  "vulnerabilities": [
+    {
+      "id": "CVE-2023-32681",
+      "source": { "name": "NVD" },
+      "ratings": [{ "severity": "medium", "method": "CVSSv31", "score": 6.1 }],
+      "analysis": {
+        "state": "in_triage",
+        "detail": "Pending AST call-path check from app entrypoint."
+      },
+      "affects": [{ "ref": "pkg-requests" }]
+    }
+  ]
+}
