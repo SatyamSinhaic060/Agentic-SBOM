@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from src.ingestion.cyclonedx import build_dependency_graph, find_dependency_paths
 
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache"})
 _DANGEROUS_CALLS = frozenset({"eval", "exec", "__import__", "os.system", "os.popen"})
@@ -138,13 +140,38 @@ def analyze_reachability(
         all_signals.extend(file_signals)
 
     components_by_ref, vuln_pairs = _extract_components_and_vulns(bom)
+    dep_graph = build_dependency_graph(bom)
+
+    # Map normalized package name -> set of component bom-refs
+    imported_refs: set[str] = set()
+    for ref, comp in components_by_ref.items():
+        comp_name = _normalize_pkg(str(comp.get("name") or ref))
+        if comp_name in all_pkg_paths:
+            imported_refs.add(ref)
+
     findings: list[dict[str, Any]] = []
 
     for ref, cve_id, vex_status in vuln_pairs:
         comp = components_by_ref.get(ref, {})
         pkg_name = str(comp.get("name") or ref)
         norm_pkg = _normalize_pkg(pkg_name)
-        call_paths = all_pkg_paths.get(norm_pkg, [])
+        direct_paths = list(all_pkg_paths.get(norm_pkg, []))
+
+        transitive_paths: list[str] = []
+        if imported_refs and dep_graph:
+            for dep_chain in find_dependency_paths(dep_graph, imported_refs, ref):
+                ancestor_ref = dep_chain[0]
+                ancestor_comp = components_by_ref.get(ancestor_ref, {})
+                ancestor_pkg = _normalize_pkg(str(ancestor_comp.get("name") or ancestor_ref))
+                anchor = (
+                    all_pkg_paths[ancestor_pkg][0]
+                    if all_pkg_paths.get(ancestor_pkg)
+                    else ancestor_ref
+                )
+                chain_str = "->".join(dep_chain)
+                transitive_paths.append(f"transitive:{chain_str} ({anchor})")
+
+        call_paths = direct_paths + transitive_paths
         findings.append(
             {
                 "package": pkg_name,
@@ -159,3 +186,36 @@ def analyze_reachability(
         )
 
     return findings
+
+
+def enrich_findings_with_kev_epss(
+    findings: Sequence[Mapping[str, Any]],
+    advisories: Sequence[Mapping[str, Any]],
+    epss_scores: Mapping[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Enrich findings with KEV presence and optional EPSS scores before HITL review."""
+    kev_cves: set[str] = set()
+    for doc in advisories:
+        for cve in doc.get("cve_ids", []):
+            if isinstance(cve, str):
+                kev_cves.add(cve.upper())
+
+    enriched: list[dict[str, Any]] = []
+    for finding in findings:
+        item = dict(finding)
+        cve_id = str(item.get("cve_id") or "").upper()
+        item["kev_listed"] = cve_id in kev_cves
+        item["epss_score"] = (
+            float(epss_scores[cve_id]) if epss_scores and cve_id in epss_scores else None
+        )
+        call_paths = item.get("call_paths", [])
+        if any(str(p).startswith("transitive:") for p in call_paths) and not any(
+            not str(p).startswith("transitive:") for p in call_paths
+        ):
+            item["reachability_kind"] = "indirect"
+        elif call_paths:
+            item["reachability_kind"] = "direct"
+        else:
+            item["reachability_kind"] = "none"
+        enriched.append(item)
+    return enriched

@@ -1,5 +1,5 @@
 # Secrets & local state
-.env
+.env*
 *.sqlite
 *.sqlite-journal
 

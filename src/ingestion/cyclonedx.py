@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -160,3 +162,61 @@ def load_and_validate_sbom(
 
     raw = resolved.read_bytes()
     return validate_cyclonedx_bytes(raw, max_bytes=max_bytes, source_path=str(resolved))
+
+
+def build_dependency_graph(bom: CycloneDXBom | Mapping[str, Any]) -> dict[str, list[str]]:
+    """Parse CycloneDX 1.6 `dependencies` edges into a forward adjacency map (ref -> dependsOn)."""
+    deps_raw = bom.dependencies if isinstance(bom, CycloneDXBom) else bom.get("dependencies", [])
+    graph: dict[str, list[str]] = {}
+    if not isinstance(deps_raw, list):
+        return graph
+
+    for edge in deps_raw:
+        if isinstance(edge, CycloneDXDependency):
+            ref = edge.ref
+            targets = list(edge.dependsOn)
+        elif isinstance(edge, Mapping):
+            ref = str(edge.get("ref") or "")
+            raw_targets = edge.get("dependsOn")
+            targets = [str(t) for t in raw_targets] if isinstance(raw_targets, list) else []
+        else:
+            continue
+        if not ref:
+            continue
+        existing = graph.setdefault(ref, [])
+        for t in targets:
+            if t and t not in existing:
+                existing.append(t)
+    return graph
+
+
+def find_dependency_paths(
+    graph: Mapping[str, list[str]],
+    start_refs: set[str],
+    target_ref: str,
+    *,
+    max_depth: int = 16,
+) -> list[list[str]]:
+    """Return cycle-safe shortest/bounded dependency paths from any start_ref to target_ref."""
+    if not target_ref or not start_refs:
+        return []
+
+    paths: list[list[str]] = []
+    for start in sorted(start_refs):
+        if start == target_ref:
+            continue
+        queue: deque[list[str]] = deque([[start]])
+        visited: set[str] = {start}
+        while queue:
+            current = queue.popleft()
+            if len(current) - 1 >= max_depth:
+                continue
+            node = current[-1]
+            for nxt in graph.get(node, []):
+                if nxt == target_ref:
+                    paths.append([*current, nxt])
+                    continue
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append([*current, nxt])
+    return paths

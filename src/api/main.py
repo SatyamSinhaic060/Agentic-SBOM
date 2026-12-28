@@ -262,7 +262,11 @@ def create_app(
                     payload={
                         "summary": result.get("summary", ""),
                         "cited_doc_ids": result.get("cited_doc_ids", []),
+                        "retrieved_doc_ids_and_hashes": result.get(
+                            "retrieved_doc_ids_and_hashes", []
+                        ),
                         "findings": result.get("findings", []),
+                        "enriched_findings": result.get("enriched_findings", []),
                         "applied_actions": result.get("applied_actions", []),
                     },
                 )

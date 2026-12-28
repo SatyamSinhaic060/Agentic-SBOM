@@ -55,7 +55,9 @@ class AgentState(TypedDict, total=False):
     source_root: str
     query: str
     advisories: list[AdvisoryDoc]
+    retrieved_doc_ids_and_hashes: list[dict[str, str]]
     findings: list[Finding]
+    enriched_findings: list[dict[str, Any]]
     cited_doc_ids: list[str]
     summary: str
     pending_action: InterruptRequest | None

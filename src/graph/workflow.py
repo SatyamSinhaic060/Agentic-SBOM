@@ -21,13 +21,14 @@ from src.graph.state import (
     InterruptRequest,
     VexStatus,
 )
-from src.llm.provider import LLMProvider, build_grounded_prompt
+from src.llm.provider import LLMProvider, build_grounded_prompt, filter_grounded_citations
 from src.llm.redactor import redact_mapping, redact_text
-from src.tools.reachability import analyze_reachability
+from src.tools.reachability import analyze_reachability, enrich_findings_with_kev_epss
 
 NODE_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "retrieve_advisories": frozenset({"advisory_store.search"}),
     "analyze_reachability": frozenset({"ast.analyze_reachability"}),
+    "enrich_kev_epss": frozenset({"advisory.kev_epss_enrich"}),
     "synthesize": frozenset({"llm.generate", "redactor.redact_text"}),
     "hitl_gate": frozenset({"langgraph.interrupt"}),
     "apply_action": frozenset({"vex.record_decision"}),
@@ -95,7 +96,22 @@ class AdvisoryStore:
     def index(self, tenant_id: str, documents: list[dict[str, Any]]) -> list[AdvisoryDoc]:
         bucket = self._docs.setdefault(tenant_id, [])
         added: list[AdvisoryDoc] = []
+        expanded: list[dict[str, Any]] = []
         for raw_doc in documents:
+            vulns = raw_doc.get("vulnerabilities")
+            if (
+                isinstance(vulns, list)
+                and not raw_doc.get("cveID")
+                and not raw_doc.get("cve_id")
+                and not raw_doc.get("id")
+            ):
+                for item in vulns:
+                    if isinstance(item, dict):
+                        expanded.append(item)
+            else:
+                expanded.append(raw_doc)
+
+        for raw_doc in expanded:
             redacted_doc = redact_mapping(raw_doc)
             canonical = json.dumps(redacted_doc, separators=(",", ":"), sort_keys=True)
             digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -260,7 +276,7 @@ def build_workflow(
             latency_ms=(time.perf_counter() - started) * 1000.0,
             retrieved_doc_ids_and_hashes=doc_refs,
         )
-        return {"advisories": docs}
+        return {"advisories": docs, "retrieved_doc_ids_and_hashes": doc_refs}
 
     def analyze_reachability_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
@@ -300,6 +316,31 @@ def build_workflow(
         )
         return {"findings": findings}
 
+    def enrich_kev_epss_node(state: AgentState) -> AgentState:
+        started = time.perf_counter()
+        assert_tool_allowed("enrich_kev_epss", "advisory.kev_epss_enrich")
+        tenant_id = state.get("tenant_id", "")
+        thread_id = state.get("thread_id", "")
+        findings = state.get("findings", [])
+        advisories = state.get("advisories", [])
+        doc_refs = state.get("retrieved_doc_ids_and_hashes") or [
+            {"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in advisories
+        ]
+        enriched = enrich_findings_with_kev_epss(findings, advisories)
+        kev_hits = sum(1 for item in enriched if item.get("kev_listed"))
+        audit_store.append(
+            tenant_id,
+            thread_id,
+            "enrich_kev_epss",
+            "enrich",
+            {"finding_count": len(enriched), "kev_hits": kev_hits},
+            tool_name="advisory.kev_epss_enrich",
+            policy_decision="allow",
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            retrieved_doc_ids_and_hashes=doc_refs,
+        )
+        return {"enriched_findings": enriched}
+
     def synthesize_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
         assert_tool_allowed("synthesize", "redactor.redact_text")
@@ -309,7 +350,9 @@ def build_workflow(
         query = state.get("query", "")
         findings = state.get("findings", [])
         advisories = state.get("advisories", [])
-        doc_refs = [{"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in advisories]
+        doc_refs = state.get("retrieved_doc_ids_and_hashes") or [
+            {"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in advisories
+        ]
 
         prompt, allowed_doc_ids = build_grounded_prompt(query, findings, advisories)
         summary = llm_provider.generate(
@@ -319,18 +362,19 @@ def build_workflow(
                 "or VEX statuses. Cite only provided doc_id and sha256 values."
             ),
         )
+        cited_doc_ids = filter_grounded_citations(summary, allowed_doc_ids)
         audit_store.append(
             tenant_id,
             thread_id,
             "synthesize",
             "llm_generate",
-            {"cited_doc_ids": allowed_doc_ids, "query": query},
+            {"cited_doc_ids": cited_doc_ids, "query": query},
             tool_name="llm.generate",
             policy_decision="allow",
             latency_ms=(time.perf_counter() - started) * 1000.0,
             retrieved_doc_ids_and_hashes=doc_refs,
         )
-        return {"summary": summary, "cited_doc_ids": allowed_doc_ids}
+        return {"summary": summary, "cited_doc_ids": cited_doc_ids}
 
     def hitl_gate_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
@@ -414,13 +458,15 @@ def build_workflow(
     graph = StateGraph(AgentState)
     graph.add_node("retrieve_advisories", retrieve_advisories_node)
     graph.add_node("analyze_reachability", analyze_reachability_node)
+    graph.add_node("enrich_kev_epss", enrich_kev_epss_node)
     graph.add_node("synthesize", synthesize_node)
     graph.add_node("hitl_gate", hitl_gate_node)
     graph.add_node("apply_action", apply_action_node)
 
     graph.add_edge(START, "retrieve_advisories")
     graph.add_edge("retrieve_advisories", "analyze_reachability")
-    graph.add_edge("analyze_reachability", "synthesize")
+    graph.add_edge("analyze_reachability", "enrich_kev_epss")
+    graph.add_edge("enrich_kev_epss", "synthesize")
     graph.add_edge("synthesize", "hitl_gate")
     graph.add_edge("hitl_gate", "apply_action")
     graph.add_edge("apply_action", END)

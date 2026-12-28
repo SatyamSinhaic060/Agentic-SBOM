@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Protocol
 
 import httpx
@@ -126,3 +127,19 @@ def build_grounded_prompt(
         "</untrusted_data>"
     )
     return prompt, allowed_doc_ids
+
+
+_DOC_ID_RE = re.compile(r"\bdoc_[a-zA-Z0-9_-]+\b")
+
+
+def filter_grounded_citations(summary: str, allowed_doc_ids: list[str]) -> list[str]:
+    """Keep only doc_ids that were actually retrieved; never accept hallucinated citations."""
+    allowed_set = set(allowed_doc_ids)
+    mentioned = _DOC_ID_RE.findall(summary)
+    if mentioned:
+        seen: list[str] = []
+        for doc_id in mentioned:
+            if doc_id in allowed_set and doc_id not in seen:
+                seen.append(doc_id)
+        return seen
+    return list(allowed_doc_ids)

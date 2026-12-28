@@ -165,3 +165,58 @@ def run_grype_scan(
     argv = ["grype", f"sbom:{resolved_sbom}", "-o", "json"]
     env = _minimal_env(extra_env)
     return _run_json_command(argv, env=env, timeout_seconds=timeout_seconds, runner=runner)
+
+
+def is_offline_scanner_enabled(enabled: bool | None = None) -> bool:
+    if enabled is not None:
+        return enabled
+    return os.environ.get("ENABLE_OFFLINE_SCANNERS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def offline_scan(
+    target: str | Path,
+    *,
+    workspace_root: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    enabled: bool | None = None,
+    timeout_seconds: int = DEFAULT_SCANNER_TIMEOUT_SECONDS,
+    runner: SubprocessRunner = subprocess.run,
+) -> dict[str, Any]:
+    """Opt-in offline scanner wrapper enforcing shell=False, workspace bounds, and no DB updates."""
+    if not is_offline_scanner_enabled(enabled):
+        return {
+            "enabled": False,
+            "status": "skipped",
+            "reason": "Set ENABLE_OFFLINE_SCANNERS=true or pass enabled=True to execute scanners.",
+        }
+
+    # Validate target path bounds before invoking any subprocess.
+    resolved_target = _resolve_target_path(target, workspace_root=workspace_root)
+    syft_output = run_syft_scan(
+        resolved_target,
+        workspace_root=workspace_root,
+        output_format="cyclonedx-json",
+        timeout_seconds=timeout_seconds,
+        runner=runner,
+    )
+    if resolved_target.is_file():
+        grype_output = run_grype_scan(
+            resolved_target,
+            workspace_root=workspace_root,
+            cache_dir=cache_dir,
+            timeout_seconds=timeout_seconds,
+            runner=runner,
+        )
+    else:
+        grype_output = {"matches": [], "status": "skipped_directory_sbom"}
+
+    return {
+        "enabled": True,
+        "status": "completed",
+        "sbom": syft_output,
+        "vulnerabilities": grype_output,
+    }
