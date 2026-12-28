@@ -25,13 +25,13 @@ Security-hardened, serverless-containerized RAG AI agent for supply-chain and So
   - `POST /v1/runs/{thread_id}/resume`
   - `GET /v1/runs/{thread_id}/audit`
   Uses bearer-token authentication and derives `tenant_id` scope server-side rather than trusting client-supplied tenant headers.
-- **Ingestion & Validation (`src/ingestion/cyclonedx.py`)**: CycloneDX 1.6 Pydantic validation, `sha256` content hashing, size caps, and path/symlink traversal guards rooted at `ALLOWED_WORKSPACE_ROOT`.
+- **Ingestion & Validation (`src/ingestion/cyclonedx.py`)**: CycloneDX 1.6 Pydantic validation, `sha256` content hashing, size caps, path/symlink traversal guards rooted at `ALLOWED_WORKSPACE_ROOT`, and cycle-safe dependency graph parsing (`build_dependency_graph`, `find_dependency_paths`).
 - **Deterministic Tooling (`src/tools/`)**:
-  - `scanners.py`: Sandboxed Syft/Grype wrappers (`shell=False`, allowlisted arguments, timeouts, bounded paths).
-  - `reachability.py`: Python AST import and call-graph reachability analyzer emitting `Finding`-compatible records.
+  - `scanners.py`: Sandboxed Syft/Grype wrappers (`shell=False`, allowlisted arguments, timeouts, bounded paths) plus opt-in `offline_scan` (`ENABLE_OFFLINE_SCANNERS=true`, `GRYPE_DB_AUTO_UPDATE=false`, skipped by default).
+  - `reachability.py`: Python AST import and call-graph reachability analyzer covering both direct and transitive/indirect CycloneDX `dependencies` paths, plus `enrich_findings_with_kev_epss`.
 - **Orchestration & HITL (`src/graph/`)**:
-  - `state.py`: Typed workflow state, findings, idempotency keys, and audit event structures.
-  - `workflow.py`: LangGraph pipeline (`start` → `retrieve_advisories` → `analyze_reachability` → `synthesize` → `hitl_gate` → `apply_action`) with tenant-scoped checkpointing, per-node tool allowlists, and `interrupt()` gates before mutating VEX state.
+  - `state.py`: Typed workflow state, findings, `retrieved_doc_ids_and_hashes`, `enriched_findings`, idempotency keys, and audit event structures.
+  - `workflow.py`: LangGraph pipeline (`start` → `retrieve_advisories` → `analyze_reachability` → `enrich_kev_epss` → `synthesize` → `hitl_gate` → `apply_action`) with tenant-scoped checkpointing, per-node tool allowlists, grounded citation filtering (`cited_doc_ids`), and `interrupt()` gates before mutating VEX state.
 - **LLM & Pre-LLM Redaction (`src/llm/provider.py`, redactor)**: `google-genai` primary client with an Ollama fallback seam; strips secrets, tokens, credentials, and sensitive hostnames before external LLM calls.
 - **CLI (`src/cli.py`)**: `sbom-cli` supporting `health`, `ingest-sbom`, `stream-run`, `resume-run`, and `audit`.
 
@@ -54,12 +54,14 @@ Security-hardened, serverless-containerized RAG AI agent for supply-chain and So
 │   ├── tools/                 # Sandboxed scanners and AST reachability analyzer
 │   └── cli.py                 # CLI entrypoint (sbom-cli)
 ├── tests/
-│   ├── test_slice1.py         # Ingestion and validation tests
-│   ├── test_slice2.py         # Tooling and redaction tests
-│   ├── test_slice3.py         # Graph, HITL interrupt/resume, and API tests
-│   ├── test_audit_schema.py   # Required audit fields and secret-redaction tests
+│   ├── test_slice1.py                  # Ingestion and validation tests
+│   ├── test_slice2.py                  # Tooling and redaction tests
+│   ├── test_slice3.py                  # Graph, HITL interrupt/resume, and API tests
+│   ├── test_audit_schema.py            # Required audit fields and secret-redaction tests
+│   ├── test_transitive_and_citations.py # Transitive deps, KEV RAG citations, offline_scan
 │   └── security/
-│       └── test_redteam.py    # pytest -m security_redteam suite
+│       └── test_redteam.py             # pytest -m security_redteam suite
+├── .github/workflows/ci.yml            # CI: ruff, mypy, pytest, terraform, gitleaks
 └── infra/
     ├── Dockerfile             # Hardened Python 3.11-slim non-root container image
     ├── docker-compose.yml     # Local hardened runtime (read-only FS, cap_drop, loopback)
@@ -130,10 +132,16 @@ curl -s [http://127.0.0.1:8000/healthz](http://127.0.0.1:8000/healthz)
 .venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) health
 
 # 2. Ingest sample CycloneDX 1.6 SBOM
-.venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) ingest-sbom \
+.venv/bin/python -m src.cli --base-url http://127.0.0.1:8000 ingest-sbom \
   --workspace-root "$(pwd)" \
   --token "dev-tenant-token" \
   fixtures/sample_sbom.cdx.json
+
+# 2b. Ingest KEV advisories (expects {"documents": [...]}; supports catalog envelopes)
+curl -s -X POST http://127.0.0.1:8000/v1/ingest/advisories \
+  -H "Authorization: Bearer dev-tenant-token" \
+  -H "Content-Type: application/json" \
+  -d "{\"documents\":[$(cat fixtures/sample_kev.json)]}"
 
 # 3. Stream a run (pauses at hitl_gate with a thread_id and idempotency_key)
 .venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) stream-run \
@@ -191,9 +199,19 @@ terraform -chdir=infra plan
 # terraform -chdir=infra apply   # only after reviewing plan & wiring container artifacts
 ```
 
+## Not Yet a Full Vulnerability Scanner
+
+Current baseline limitations (by design for this portfolio/reference implementation):
+
+- **No bundled live CVE database**: `syft`/`grype` binaries are documented (pinned + checksum-verified) in `infra/Dockerfile` but not installed by default; `offline_scan` is opt-in (`ENABLE_OFFLINE_SCANNERS=true`) and runs with `GRYPE_DB_AUTO_UPDATE=false`.
+- **No automatic vulnerability discovery from raw source**: Reachability runs against CVEs already present in the ingested CycloneDX 1.6 SBOM and advisories ingested via `POST /v1/ingest/advisories`.
+- **Python AST reachability only**: Call-graph and import analysis covers Python `.py` files and CycloneDX `dependencies` edges (direct and indirect/transitive); it does not perform full inter-procedural dataflow or multi-language reachability.
+- **In-memory default stores**: SBOM, advisory, audit, and checkpoint stores default to tenant-isolated in-memory structures for local/test runs (persistent SQLite/external backends are future hardening work).
+- **EPSS enrichment hook**: `enrich_findings_with_kev_epss` accepts optional EPSS score maps; live EPSS feed fetching is intentionally excluded from request paths.
+
 ## Portfolio Evidence & Troubleshooting
 
 - **`{"detail":"Not Found"}` on `/`**: Expected when no landing page route is registered; use `/healthz` or `/openapi.json`.
 - **`{"detail":"Missing or invalid bearer token"}`**: Expected auth enforcement; pass `--token`.
 - **`gitleaks` false positives**: Replace synthetic test tokens (such as JWT-shaped fixtures in tests) with non-matching test values or scoped `.gitleaksignore` entries, and verify `.env` is ignored via `git check-ignore -v .env`.
-- **Verified baseline (local WSL2 + Docker)**: `ruff` clean, `mypy` clean (15 source files), `pytest -m "not security_redteam"` (19 passed), `pytest -m security_redteam` (4 passed), Terraform `fmt -check` & `validate` passing, and end-to-end CLI `ingest-sbom` → `stream-run` → `resume-run` → `audit` verified against `http://127.0.0.1:8000`.
+- **Verified baseline (local WSL2 + Docker)**: `ruff` clean, `mypy` clean (15 source files), `pytest -m "not security_redteam"` (**22 passed**), `pytest -m security_redteam` (**6 passed**), Terraform `fmt -check` & `validate` passing, `gitleaks protect --staged` clean, and end-to-end CLI `ingest-sbom` → `stream-run` → `resume-run` → `audit` verified against `http://127.0.0.1:8000`.
