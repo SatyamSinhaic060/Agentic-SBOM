@@ -273,34 +273,38 @@ def evaluate_staleness_and_provenance(
         if isinstance(meta, Mapping) and meta.get("timestamp"):
             sbom_ts = str(meta["timestamp"])
 
-    warnings: list[str] = []
+    build_provenance_warnings: list[str] = []
+    freshness_warnings: list[str] = []
     sbom_age_hours: float | None = None
     db_age_hours: float | None = None
 
     if not ctx.image_digest or not ctx.source_commit:
-        warnings.append("missing_provenance")
+        build_provenance_warnings.append("missing_build_provenance")
 
     if sbom_ts:
         parsed_sbom = _parse_iso_utc(sbom_ts)
         if parsed_sbom is None:
-            warnings.append("invalid_sbom_timestamp")
+            freshness_warnings.append("invalid_sbom_timestamp")
         else:
             sbom_age_hours = round((current - parsed_sbom).total_seconds() / 3600.0, 2)
             if sbom_age_hours > ctx.max_sbom_age_hours:
-                warnings.append("stale_sbom")
+                freshness_warnings.append("stale_sbom")
 
     if ctx.grype_db_built_at:
         parsed_db = _parse_iso_utc(ctx.grype_db_built_at)
         if parsed_db is None:
-            warnings.append("invalid_db_timestamp")
+            freshness_warnings.append("invalid_db_timestamp")
         else:
             db_age_hours = round((current - parsed_db).total_seconds() / 3600.0, 2)
             if db_age_hours > ctx.max_db_age_hours:
-                warnings.append("stale_vuln_db")
+                freshness_warnings.append("stale_vuln_db")
 
-    fail_closed = any(w in {"stale_sbom", "stale_vuln_db"} for w in warnings)
+    warnings = [*build_provenance_warnings, *freshness_warnings]
+    fail_closed = any(w in {"stale_sbom", "stale_vuln_db"} for w in freshness_warnings)
     return {
         "warnings": warnings,
+        "build_provenance_warnings": build_provenance_warnings,
+        "freshness_warnings": freshness_warnings,
         "fail_closed": fail_closed,
         "sbom_age_hours": sbom_age_hours,
         "db_age_hours": db_age_hours,

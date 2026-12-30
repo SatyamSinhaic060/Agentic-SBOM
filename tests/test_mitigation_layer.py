@@ -183,9 +183,24 @@ def test_staleness_and_missing_provenance_fail_closed() -> None:
         now=now,
     )
     assert stale["fail_closed"] is True
-    assert "missing_provenance" in stale["warnings"]
-    assert "stale_sbom" in stale["warnings"]
-    assert "stale_vuln_db" in stale["warnings"]
+    assert "missing_build_provenance" in stale["build_provenance_warnings"]
+    assert "missing_build_provenance" in stale["warnings"]
+    assert "stale_sbom" in stale["freshness_warnings"]
+    assert "stale_vuln_db" in stale["freshness_warnings"]
+
+    # Valid freshness timestamps without build identity keep freshness_warnings empty.
+    fresh_no_build = evaluate_staleness_and_provenance(
+        {
+            "sbom_generated_at": (now - timedelta(hours=1)).isoformat(),
+            "grype_db_built_at": (now - timedelta(hours=2)).isoformat(),
+            "max_db_age_hours": 48.0,
+            "max_sbom_age_hours": 168.0,
+        },
+        now=now,
+    )
+    assert fresh_no_build["fail_closed"] is False
+    assert fresh_no_build["freshness_warnings"] == []
+    assert fresh_no_build["build_provenance_warnings"] == ["missing_build_provenance"]
 
     fresh = evaluate_staleness_and_provenance(
         {
@@ -311,7 +326,8 @@ def test_vex_waiver_validation_and_workflow_wiring() -> None:
     staleness_ev = next(e for e in audit_events if e["action"] == "staleness_check")
     assert staleness_ev["policy_decision"] == "deny"
     assert "stale_vuln_db" in staleness_ev["payload"]["warnings"]
-    assert "missing_provenance" in staleness_ev["payload"]["warnings"]
+    assert "missing_build_provenance" in staleness_ev["payload"]["build_provenance_warnings"]
+    assert "stale_vuln_db" in staleness_ev["payload"]["freshness_warnings"]
 
     waiver_ev = next(e for e in audit_events if e["action"] == "waiver_rejected")
     assert waiver_ev["policy_decision"] == "deny"
@@ -374,3 +390,94 @@ def test_triage_summary_dedup_and_compact_audit_export() -> None:
     assert compact["returned_events"] == 10
     assert compact["truncated"] is True
     assert compact["events"][0]["payload_preview"].endswith("...")
+
+
+def test_advisory_retrieval_regression_and_zero_match_diagnostics() -> None:
+    client = TestClient(create_app(llm_provider=OfflineStubProvider()))
+    sbom_id = client.post(
+        "/v1/ingest/sbom",
+        json={"bom": _bom_without_vulns()},
+        headers=AUTH_HEADERS,
+    ).json()["sbom_id"]
+
+    # Grype match uses lowercase/padded GHSA id with related CVE-2023-32681.
+    grype_related = {
+        "descriptor": {"name": "grype", "db": {"built": datetime.now(UTC).isoformat()}},
+        "matches": [
+            {
+                "vulnerability": {"id": " ghsa-j8r2-6x86-q33q ", "severity": "High"},
+                "relatedVulnerabilities": [{"id": " cve-2023-32681 "}],
+                "artifact": {
+                    "name": "requests",
+                    "version": "2.31.0",
+                    "purl": "pkg:pypi/requests@2.31.0",
+                },
+                "matchDetails": [{"type": "exact-direct-match"}],
+            }
+        ],
+    }
+
+    # 1. No advisories indexed yet for tenant -> explicit reason.
+    ev_empty = _parse_sse(
+        client.post(
+            "/v1/runs/stream",
+            json={
+                "sbom_id": sbom_id,
+                "query": "before ingest",
+                "options": {"grype_report": grype_related},
+            },
+            headers=AUTH_HEADERS,
+        ).text
+    )
+    t_empty = ev_empty[0]["thread_id"]
+    audit_empty = client.get(f"/v1/runs/{t_empty}/audit", headers=AUTH_HEADERS).json()["events"]
+    ret_empty = next(e for e in audit_empty if e["node"] == "retrieve_advisories")
+    assert ret_empty["payload"]["count"] == 0
+    assert ret_empty["payload"]["indexed_count"] == 0
+    assert ret_empty["payload"]["reason"] == "no_advisories_indexed_for_tenant"
+
+    # 2. Unrelated advisory indexed -> explicit no_matching_cve_ids reason.
+    client.post(
+        "/v1/ingest/advisories",
+        json={"documents": [{"cveID": "CVE-2099-9999", "notes": "unrelated"}]},
+        headers=AUTH_HEADERS,
+    )
+    ev_miss = _parse_sse(
+        client.post(
+            "/v1/runs/stream",
+            json={
+                "sbom_id": sbom_id,
+                "query": "unrelated indexed",
+                "options": {"grype_report": grype_related},
+            },
+            headers=AUTH_HEADERS,
+        ).text
+    )
+    t_miss = ev_miss[0]["thread_id"]
+    audit_miss = client.get(f"/v1/runs/{t_miss}/audit", headers=AUTH_HEADERS).json()["events"]
+    ret_miss = next(e for e in audit_miss if e["node"] == "retrieve_advisories")
+    assert ret_miss["payload"]["count"] == 0
+    assert ret_miss["payload"]["indexed_count"] == 1
+    assert ret_miss["payload"]["reason"] == "no_matching_cve_ids"
+
+    # 3. Matching KEV ingested for same tenant -> non-empty doc_refs and reason == "matched".
+    kev = json.loads(SAMPLE_KEV.read_text(encoding="utf-8"))
+    client.post("/v1/ingest/advisories", json={"documents": [kev]}, headers=AUTH_HEADERS)
+    ev_hit = _parse_sse(
+        client.post(
+            "/v1/runs/stream",
+            json={
+                "sbom_id": sbom_id,
+                "query": "after ingest",
+                "options": {"grype_report": grype_related},
+            },
+            headers=AUTH_HEADERS,
+        ).text
+    )
+    t_hit = ev_hit[0]["thread_id"]
+    audit_hit = client.get(f"/v1/runs/{t_hit}/audit", headers=AUTH_HEADERS).json()["events"]
+    ret_hit = next(e for e in audit_hit if e["node"] == "retrieve_advisories")
+    assert ret_hit["payload"]["count"] == 1
+    assert ret_hit["payload"]["reason"] == "matched"
+    assert len(ret_hit["retrieved_doc_ids_and_hashes"]) == 1
+    assert ret_hit["retrieved_doc_ids_and_hashes"][0]["doc_id"].startswith("doc_")

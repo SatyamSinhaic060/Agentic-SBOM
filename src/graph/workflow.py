@@ -71,18 +71,31 @@ def _normalize_vex(raw: Any) -> VexStatus:
     return "under_investigation"
 
 
+def _normalize_vuln_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().upper()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("CVE-", "GHSA-")):
+        return cleaned
+    return None
+
+
 def _extract_cve_ids(doc: Mapping[str, Any]) -> list[str]:
-    cve_ids: list[str] = []
+    cve_ids: set[str] = set()
     for key in ("cveID", "cve_id", "id"):
-        value = doc.get(key)
-        if isinstance(value, str) and value.upper().startswith("CVE-"):
-            cve_ids.append(value.upper())
-    extra = doc.get("cve_ids")
-    if isinstance(extra, list):
-        for item in extra:
-            if isinstance(item, str) and item.upper().startswith("CVE-"):
-                cve_ids.append(item.upper())
-    return sorted(set(cve_ids))
+        norm = _normalize_vuln_id(doc.get(key))
+        if norm:
+            cve_ids.add(norm)
+    for list_key in ("cve_ids", "aliases", "related"):
+        extra = doc.get(list_key)
+        if isinstance(extra, list):
+            for item in extra:
+                norm = _normalize_vuln_id(item)
+                if norm:
+                    cve_ids.add(norm)
+    return sorted(cve_ids)
 
 
 class SBOMStore:
@@ -147,15 +160,19 @@ class AdvisoryStore:
                 "source": source,
                 "cve_ids": _extract_cve_ids(redacted_doc),
             }
-            bucket.append(entry)
+            if not any(existing["doc_id"] == doc_id for existing in bucket):
+                bucket.append(entry)
             added.append(entry)
         return added
+
+    def count(self, tenant_id: str) -> int:
+        return len(self._docs.get(tenant_id, []))
 
     def search(self, tenant_id: str, cve_ids: set[str]) -> list[AdvisoryDoc]:
         docs = self._docs.get(tenant_id, [])
         if not cve_ids:
             return list(docs)
-        wanted = {c.upper() for c in cve_ids}
+        wanted = {c.strip().upper() for c in cve_ids if c.strip()}
         return [d for d in docs if wanted.intersection(d["cve_ids"])]
 
 
@@ -269,28 +286,56 @@ def build_workflow(
         tenant_id = state.get("tenant_id", "")
         thread_id = state.get("thread_id", "")
         bom = state.get("bom", {})
-        cves = {
-            str(v.get("id")).upper()
-            for v in bom.get("vulnerabilities", [])
-            if isinstance(v, Mapping) and v.get("id")
-        }
+        cves: set[str] = set()
+        for v in bom.get("vulnerabilities", []):
+            if isinstance(v, Mapping):
+                norm = _normalize_vuln_id(v.get("id"))
+                if norm:
+                    cves.add(norm)
         grype_report = state.get("grype_report")
         if isinstance(grype_report, Mapping):
             raw_matches = grype_report.get("matches", [])
             if isinstance(raw_matches, list):
                 for m in raw_matches:
-                    if isinstance(m, Mapping) and isinstance(m.get("vulnerability"), Mapping):
-                        vid = m["vulnerability"].get("id")
-                        if vid:
-                            cves.add(str(vid).upper())
+                    if not isinstance(m, Mapping):
+                        continue
+                    vuln = m.get("vulnerability")
+                    if isinstance(vuln, Mapping):
+                        norm = _normalize_vuln_id(vuln.get("id"))
+                        if norm:
+                            cves.add(norm)
+                    related = m.get("relatedVulnerabilities")
+                    if isinstance(related, list):
+                        for rel in related:
+                            if isinstance(rel, Mapping):
+                                rel_norm = _normalize_vuln_id(rel.get("id"))
+                                if rel_norm:
+                                    cves.add(rel_norm)
+
+        indexed_count = advisory_store.count(tenant_id)
         docs = advisory_store.search(tenant_id, cves)
+        if docs:
+            reason = "matched"
+        elif indexed_count == 0:
+            reason = "no_advisories_indexed_for_tenant"
+        elif not cves:
+            reason = "no_cves_in_scan"
+        else:
+            reason = "no_matching_cve_ids"
+
         doc_refs = [{"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in docs]
         audit_store.append(
             tenant_id,
             thread_id,
             "retrieve_advisories",
             "search",
-            {"doc_ids": [d["doc_id"] for d in docs], "count": len(docs)},
+            {
+                "doc_ids": [d["doc_id"] for d in docs],
+                "count": len(docs),
+                "indexed_count": indexed_count,
+                "queried_cves": sorted(cves),
+                "reason": reason,
+            },
             tool_name="advisory_store.search",
             policy_decision="allow",
             latency_ms=(time.perf_counter() - started) * 1000.0,
@@ -332,6 +377,8 @@ def build_workflow(
             "staleness_check",
             {
                 "warnings": warnings,
+                "build_provenance_warnings": staleness["build_provenance_warnings"],
+                "freshness_warnings": staleness["freshness_warnings"],
                 "fail_closed": fail_closed,
                 "sbom_age_hours": staleness["sbom_age_hours"],
                 "db_age_hours": staleness["db_age_hours"],
