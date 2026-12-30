@@ -25,3 +25,30 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+
+# Python packaging & builds
+*.egg-info/
+build/
+dist/
+*.whl
+
+# Keep env templates if added
+!.env.example
+
+# SQLite variants
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Terraform plans
+*.tfplan
+tfplan*
+
+# Local eval / JS tooling
+node_modules/
+.promptfoo/
+
+# OS metadata
+.DS_Store
+Thumbs.db
