@@ -224,3 +224,42 @@ Current baseline limitations (by design for this portfolio/reference implementat
 - **`{"detail":"Missing or invalid bearer token"}`**: Expected auth enforcement; pass `--token`.
 - **`gitleaks` false positives**: Replace synthetic test tokens (such as JWT-shaped fixtures in tests) with non-matching test values or scoped `.gitleaksignore` entries, and verify `.env` is ignored via `git check-ignore -v .env`.
 - **Verified baseline (local WSL2 + Docker)**: `ruff` clean, `mypy` clean (15 source files), `pytest -m "not security_redteam"` (**22 passed**), `pytest -m security_redteam` (**6 passed**), Terraform `fmt -check` & `validate` passing, `gitleaks protect --staged` clean, and end-to-end CLI `ingest-sbom` → `stream-run` → `resume-run` → `audit` verified against `http://127.0.0.1:8000`.
+
+## End-to-End Verification (Docker + CLI)
+
+1. Start the stack and verify health:
+   ```bash
+   docker compose -f infra/docker-compose.yml up -d --build
+   curl -sf [http://127.0.0.1:8000/healthz](http://127.0.0.1:8000/healthz)
+   ```
+
+2. Generate SBOM + Grype report (ensure CycloneDX `specVersion` is `1.6` if required by ingestion):
+   ```bash
+   mkdir -p /tmp/sbom-test
+   syft dir:. --exclude './.venv/**' --exclude '**/.git/**' -o cyclonedx-json=/tmp/sbom-test/app.cdx.json
+   grype sbom:/tmp/sbom-test/app.cdx.json -o json > /tmp/sbom-test/grype.json
+   ```
+
+3. Ingest SBOM and deduplicated advisories:
+   ```bash
+   .venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) ingest-sbom \
+     --workspace-root /tmp/sbom-test --token "dev-tenant-token" /tmp/sbom-test/app.cdx16.json
+   curl -sf -X POST [http://127.0.0.1:8000/v1/ingest/advisories](http://127.0.0.1:8000/v1/ingest/advisories) \
+     -H "Authorization: Bearer dev-tenant-token" \
+     -H "Content-Type: application/json" \
+     --data-binary @/tmp/sbom-test/advisories_dedup.json
+   ```
+
+4. Stream with inline `options.grype_report` and `options.provenance` (pauses at `hitl_gate` with `event: "interrupt"`), then resume and inspect audit:
+   ```bash
+   curl -sN -X POST [http://127.0.0.1:8000/v1/runs/stream](http://127.0.0.1:8000/v1/runs/stream) \
+     -H "Authorization: Bearer dev-tenant-token" \
+     -H "Content-Type: application/json" \
+     --data-binary @/tmp/sbom-test/stream_req.json | tee /tmp/sbom-test/stream.sse
+
+   .venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) resume-run \
+     --decision approve --token "dev-tenant-token" "$THREAD_ID"
+
+   .venv/bin/python -m src.cli --base-url [http://127.0.0.1:8000](http://127.0.0.1:8000) audit \
+     --token "dev-tenant-token" "$THREAD_ID"
+   ```
