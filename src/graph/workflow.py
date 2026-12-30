@@ -21,17 +21,28 @@ from src.graph.state import (
     InterruptRequest,
     VexStatus,
 )
+from src.ingestion.cyclonedx import evaluate_staleness_and_provenance
+from src.ingestion.grype import normalize_grype_matches
 from src.llm.provider import LLMProvider, build_grounded_prompt, filter_grounded_citations
 from src.llm.redactor import redact_mapping, redact_text
-from src.tools.reachability import analyze_reachability, enrich_findings_with_kev_epss
+from src.tools.reachability import (
+    analyze_grype_findings_reachability,
+    analyze_reachability,
+    classify_reachability_buckets,
+    enrich_findings_with_kev_epss,
+    validate_vex_waiver,
+)
+from src.tools.triage import build_triage_summary, render_triage_markdown
 
 NODE_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "retrieve_advisories": frozenset({"advisory_store.search"}),
-    "analyze_reachability": frozenset({"ast.analyze_reachability"}),
+    "analyze_reachability": frozenset(
+        {"ast.analyze_reachability", "grype.normalize_matches", "provenance.check_staleness"}
+    ),
     "enrich_kev_epss": frozenset({"advisory.kev_epss_enrich"}),
     "synthesize": frozenset({"llm.generate", "redactor.redact_text"}),
     "hitl_gate": frozenset({"langgraph.interrupt"}),
-    "apply_action": frozenset({"vex.record_decision"}),
+    "apply_action": frozenset({"vex.record_decision", "vex.validate_waiver"}),
 }
 
 _VALID_VEX_STATUSES: frozenset[str] = frozenset(
@@ -263,6 +274,15 @@ def build_workflow(
             for v in bom.get("vulnerabilities", [])
             if isinstance(v, Mapping) and v.get("id")
         }
+        grype_report = state.get("grype_report")
+        if isinstance(grype_report, Mapping):
+            raw_matches = grype_report.get("matches", [])
+            if isinstance(raw_matches, list):
+                for m in raw_matches:
+                    if isinstance(m, Mapping) and isinstance(m.get("vulnerability"), Mapping):
+                        vid = m["vulnerability"].get("id")
+                        if vid:
+                            cves.add(str(vid).upper())
         docs = advisory_store.search(tenant_id, cves)
         doc_refs = [{"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in docs]
         audit_store.append(
@@ -281,14 +301,70 @@ def build_workflow(
     def analyze_reachability_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
         assert_tool_allowed("analyze_reachability", "ast.analyze_reachability")
+        assert_tool_allowed("analyze_reachability", "grype.normalize_matches")
+        assert_tool_allowed("analyze_reachability", "provenance.check_staleness")
         tenant_id = state.get("tenant_id", "")
         thread_id = state.get("thread_id", "")
         bom = state.get("bom", {})
         source_root = state.get("source_root", "")
+        grype_report = state.get("grype_report")
 
-        if source_root:
-            raw_findings = analyze_reachability(bom, source_root)
+        normalized_grype: list[dict[str, Any]] = []
+        needs_review: list[dict[str, Any]] = []
+        grype_db_built_at: str | None = state.get("grype_db_built_at")
+
+        if isinstance(grype_report, Mapping) and grype_report:
+            normalized_grype, needs_review, parsed_built = normalize_grype_matches(grype_report)
+            if parsed_built:
+                grype_db_built_at = parsed_built
+
+        prov_input = dict(state.get("provenance") or {})
+        if grype_db_built_at and not prov_input.get("grype_db_built_at"):
+            prov_input["grype_db_built_at"] = grype_db_built_at
+        staleness = evaluate_staleness_and_provenance(prov_input, bom=bom)
+        warnings = list(staleness["warnings"])
+        fail_closed = bool(staleness["fail_closed"])
+
+        audit_store.append(
+            tenant_id,
+            thread_id,
+            "analyze_reachability",
+            "staleness_check",
+            {
+                "warnings": warnings,
+                "fail_closed": fail_closed,
+                "sbom_age_hours": staleness["sbom_age_hours"],
+                "db_age_hours": staleness["db_age_hours"],
+            },
+            tool_name="provenance.check_staleness",
+            policy_decision="deny" if fail_closed else "allow",
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+        )
+
+        if normalized_grype:
+            joined = analyze_grype_findings_reachability(
+                bom,
+                normalized_grype,
+                source_root=source_root or None,
+            )
+            enriched_base = joined
             findings: list[Finding] = [
+                {
+                    "package": str(f["package"]),
+                    "version": str(f["version"]),
+                    "purl": str(f["purl"]),
+                    "cve_id": str(f["cve_id"]),
+                    "vex_status": _normalize_vex(f["vex_status"]),
+                    "reachable": bool(f["reachable"]),
+                    "call_paths": [str(p) for p in f["call_paths"]],
+                    "malicious_signals": [str(s) for s in f["malicious_signals"]],
+                }
+                for f in joined
+            ]
+        elif source_root:
+            raw_findings = analyze_reachability(bom, source_root)
+            enriched_base = raw_findings
+            findings = [
                 {
                     "package": str(f["package"]),
                     "version": str(f["version"]),
@@ -303,43 +379,74 @@ def build_workflow(
             ]
         else:
             findings = _findings_from_bom_without_source(bom)
+            enriched_base = [dict(f) for f in findings]
 
         audit_store.append(
             tenant_id,
             thread_id,
             "analyze_reachability",
             "analyze",
-            {"finding_count": len(findings)},
+            {
+                "finding_count": len(findings),
+                "needs_review_count": len(needs_review),
+                "warnings": warnings,
+            },
             tool_name="ast.analyze_reachability",
             policy_decision="allow",
             latency_ms=(time.perf_counter() - started) * 1000.0,
         )
-        return {"findings": findings}
+        return {
+            "findings": findings,
+            "enriched_findings": enriched_base,
+            "grype_findings": normalized_grype,
+            "needs_review_findings": needs_review,
+            "grype_db_built_at": grype_db_built_at,
+            "staleness_warnings": warnings,
+            "fail_closed": fail_closed,
+        }
 
     def enrich_kev_epss_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
         assert_tool_allowed("enrich_kev_epss", "advisory.kev_epss_enrich")
         tenant_id = state.get("tenant_id", "")
         thread_id = state.get("thread_id", "")
-        findings = state.get("findings", [])
+        base_items = state.get("enriched_findings") or [dict(f) for f in state.get("findings", [])]
         advisories = state.get("advisories", [])
         doc_refs = state.get("retrieved_doc_ids_and_hashes") or [
             {"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in advisories
         ]
-        enriched = enrich_findings_with_kev_epss(findings, advisories)
+        enriched = enrich_findings_with_kev_epss(base_items, advisories)
+        buckets = classify_reachability_buckets(enriched)
+        summary_obj = build_triage_summary(
+            enriched,
+            advisories,
+            buckets=buckets,
+            warnings=state.get("staleness_warnings", []),
+            needs_review=state.get("needs_review_findings", []),
+        )
+        summary_md = render_triage_markdown(summary_obj)
         kev_hits = sum(1 for item in enriched if item.get("kev_listed"))
         audit_store.append(
             tenant_id,
             thread_id,
             "enrich_kev_epss",
             "enrich",
-            {"finding_count": len(enriched), "kev_hits": kev_hits},
+            {
+                "finding_count": len(enriched),
+                "kev_hits": kev_hits,
+                "bucket_counts": summary_obj["bucket_counts"],
+            },
             tool_name="advisory.kev_epss_enrich",
             policy_decision="allow",
             latency_ms=(time.perf_counter() - started) * 1000.0,
             retrieved_doc_ids_and_hashes=doc_refs,
         )
-        return {"enriched_findings": enriched}
+        return {
+            "enriched_findings": enriched,
+            "reachability_buckets": buckets,
+            "triage_summary": summary_obj,
+            "triage_markdown": summary_md,
+        }
 
     def synthesize_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
@@ -415,19 +522,49 @@ def build_workflow(
     def apply_action_node(state: AgentState) -> AgentState:
         started = time.perf_counter()
         assert_tool_allowed("apply_action", "vex.record_decision")
+        assert_tool_allowed("apply_action", "vex.validate_waiver")
         tenant_id = state.get("tenant_id", "")
         thread_id = state.get("thread_id", "")
         pending = state.get("pending_action")
         decision_obj = state.get("hitl_decision") or {}
         decision = str(decision_obj.get("decision", "reject"))
+        extra_payload = decision_obj.get("payload")
         applied = list(state.get("applied_actions", []))
         advisories = state.get("advisories", [])
+        cited_doc_ids = set(state.get("cited_doc_ids", []))
         doc_refs = [{"doc_id": d["doc_id"], "sha256": d["sha256"]} for d in advisories]
 
         if pending is None or decision == "skip":
             return {"applied_actions": applied}
 
         key = pending["idempotency_key"]
+        requested_not_affected = isinstance(extra_payload, Mapping) and (
+            extra_payload.get("vex_status") == "not_affected" or "waiver" in extra_payload
+        )
+        if decision == "approve" and requested_not_affected:
+            waiver = (
+                extra_payload.get("waiver")
+                if isinstance(extra_payload, Mapping)
+                else None
+            )
+            waiver_ok, waiver_reasons = validate_vex_waiver(
+                waiver if isinstance(waiver, Mapping) else None,
+                allowed_doc_ids=cited_doc_ids or None,
+            )
+            if not waiver_ok:
+                audit_store.append(
+                    tenant_id,
+                    thread_id,
+                    "apply_action",
+                    "waiver_rejected",
+                    {"idempotency_key": key, "reasons": waiver_reasons},
+                    tool_name="vex.validate_waiver",
+                    policy_decision="deny",
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    retrieved_doc_ids_and_hashes=doc_refs,
+                )
+                return {"applied_actions": applied, "pending_action": None}
+
         if decision == "approve" and key not in applied:
             applied.append(key)
             audit_store.append(
@@ -483,6 +620,8 @@ def invoke_workflow_start(
     bom: dict[str, Any],
     query: str,
     source_root: str = "",
+    grype_report: dict[str, Any] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     config = {"configurable": {"thread_id": scoped_thread_id(tenant_id, thread_id)}}
     initial_state: AgentState = {
@@ -494,6 +633,10 @@ def invoke_workflow_start(
         "query": query,
         "applied_actions": [],
     }
+    if grype_report is not None:
+        initial_state["grype_report"] = grype_report
+    if provenance is not None:
+        initial_state["provenance"] = provenance
     result = dict(graph.invoke(initial_state, config=cast(Any, config)))
     interrupts = result.get("__interrupt__", [])
     interrupt_payloads = [

@@ -5,6 +5,7 @@ import json
 import os
 from collections import deque
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -220,3 +221,91 @@ def find_dependency_paths(
                     visited.add(nxt)
                     queue.append([*current, nxt])
     return paths
+
+
+DEFAULT_MAX_DB_AGE_HOURS = 48.0
+DEFAULT_MAX_SBOM_AGE_HOURS = 168.0
+
+
+class ProvenanceContext(BaseModel):
+    """Optional build/provenance metadata for SBOM and vulnerability DB staleness checks."""
+
+    image_digest: str | None = None
+    source_commit: str | None = None
+    sbom_generated_at: str | None = None
+    grype_db_built_at: str | None = None
+    max_db_age_hours: float = DEFAULT_MAX_DB_AGE_HOURS
+    max_sbom_age_hours: float = DEFAULT_MAX_SBOM_AGE_HOURS
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def evaluate_staleness_and_provenance(
+    provenance: ProvenanceContext | Mapping[str, Any] | None,
+    *,
+    bom: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate optional provenance fields and emit staleness warnings for CI/release gates."""
+    ctx = (
+        provenance
+        if isinstance(provenance, ProvenanceContext)
+        else ProvenanceContext.model_validate(dict(provenance) if provenance else {})
+    )
+    current = now if now is not None else datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+
+    sbom_ts = ctx.sbom_generated_at
+    if not sbom_ts and bom is not None:
+        meta = bom.get("metadata")
+        if isinstance(meta, Mapping) and meta.get("timestamp"):
+            sbom_ts = str(meta["timestamp"])
+
+    warnings: list[str] = []
+    sbom_age_hours: float | None = None
+    db_age_hours: float | None = None
+
+    if not ctx.image_digest or not ctx.source_commit:
+        warnings.append("missing_provenance")
+
+    if sbom_ts:
+        parsed_sbom = _parse_iso_utc(sbom_ts)
+        if parsed_sbom is None:
+            warnings.append("invalid_sbom_timestamp")
+        else:
+            sbom_age_hours = round((current - parsed_sbom).total_seconds() / 3600.0, 2)
+            if sbom_age_hours > ctx.max_sbom_age_hours:
+                warnings.append("stale_sbom")
+
+    if ctx.grype_db_built_at:
+        parsed_db = _parse_iso_utc(ctx.grype_db_built_at)
+        if parsed_db is None:
+            warnings.append("invalid_db_timestamp")
+        else:
+            db_age_hours = round((current - parsed_db).total_seconds() / 3600.0, 2)
+            if db_age_hours > ctx.max_db_age_hours:
+                warnings.append("stale_vuln_db")
+
+    fail_closed = any(w in {"stale_sbom", "stale_vuln_db"} for w in warnings)
+    return {
+        "warnings": warnings,
+        "fail_closed": fail_closed,
+        "sbom_age_hours": sbom_age_hours,
+        "db_age_hours": db_age_hours,
+        "image_digest": ctx.image_digest,
+        "source_commit": ctx.source_commit,
+        "sbom_generated_at": sbom_ts,
+        "grype_db_built_at": ctx.grype_db_built_at,
+    }

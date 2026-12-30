@@ -54,10 +54,20 @@ class AgentState(TypedDict, total=False):
     bom: dict[str, Any]
     source_root: str
     query: str
+    provenance: dict[str, Any]
+    staleness_warnings: list[str]
+    fail_closed: bool
+    grype_report: dict[str, Any]
+    grype_findings: list[dict[str, Any]]
+    needs_review_findings: list[dict[str, Any]]
+    grype_db_built_at: str | None
     advisories: list[AdvisoryDoc]
     retrieved_doc_ids_and_hashes: list[dict[str, str]]
     findings: list[Finding]
     enriched_findings: list[dict[str, Any]]
+    reachability_buckets: dict[str, list[dict[str, Any]]]
+    triage_summary: dict[str, Any]
+    triage_markdown: str
     cited_doc_ids: list[str]
     summary: str
     pending_action: InterruptRequest | None

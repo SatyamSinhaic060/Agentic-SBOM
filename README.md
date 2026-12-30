@@ -199,6 +199,15 @@ terraform -chdir=infra plan
 # terraform -chdir=infra apply   # only after reviewing plan & wiring container artifacts
 ```
 
+## How Agentic-SBOM Mitigates Syft/Grype Gaps (and Remaining Scope)
+
+- **Metadata & match noise (`src/ingestion/grype.py`)**: Normalizes Grype matches into typed records (`cve_id`, `package`, `version`, `purl`, `severity`, `fix_state`, `datasource`, `match_confidence`) and quarantines ambiguous entries (Go stdlib/binary fallbacks, missing PURL/version, CPE-only matches) as `needs_review` instead of silently dropping them.
+- **SBOM/DB staleness & missing provenance (`src/ingestion/cyclonedx.py`)**: Validates optional `image_digest`, `source_commit`, `sbom_generated_at`, `grype_db_built_at`, `max_db_age_hours`, and `max_sbom_age_hours`; emits explicit `missing_provenance`, `stale_sbom`, and `stale_vuln_db` warnings with `fail_closed` flags in state and audit events.
+- **Missing reachability & context (`src/tools/reachability.py`)**: Joins normalized Grype findings against CycloneDX `dependencies` edges and Python AST imports/calls to separate `reachable_critical_high`, `transitive_only`, and `unreferenced_or_inert` (plus `reachable_other` for direct medium/low matches).
+- **Suppression drift (`src/tools/reachability.py`, `src/graph/workflow.py`)**: Rejects `not_affected` VEX waivers lacking `owner`, `reason`, `justification`, future `expires_at`, or a grounded advisory `doc_id`, and requires `hitl_gate` approval before recording decisions.
+- **Central triage & readable audit exports (`src/tools/triage.py`)**: Deduplicates advisory `doc_id` references with CVE/package/severity mappings and `sha256` hashes, renders compact JSON/Markdown triage summaries, and compacts large audit exports without dropping compliance fields.
+- **Remaining non-goals**: Agentic-SBOM does **not** replace dedicated **secret scanning** (e.g., Gitleaks), **IaC/SAST/DAST** tooling, or **runtime enforcement** (eBPF/admission controllers).
+
 ## Not Yet a Full Vulnerability Scanner
 
 Current baseline limitations (by design for this portfolio/reference implementation):

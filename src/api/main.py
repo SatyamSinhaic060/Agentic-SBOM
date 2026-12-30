@@ -211,6 +211,10 @@ def create_app(
         audit_store.register_thread(auth.tenant_id, thread_id)
         stored = sbom_store.get(auth.tenant_id, body.sbom_id)
         source_root = str(body.options.get("source_root", "")) if body.options else ""
+        raw_grype = body.options.get("grype_report") if body.options else None
+        grype_report = raw_grype if isinstance(raw_grype, dict) else None
+        raw_prov = body.options.get("provenance") if body.options else None
+        provenance = raw_prov if isinstance(raw_prov, dict) else None
 
         async def event_generator() -> AsyncIterator[str]:
             yield _format_sse(
@@ -241,6 +245,8 @@ def create_app(
                 bom=bom_dict,
                 query=body.query,
                 source_root=source_root,
+                grype_report=grype_report,
+                provenance=provenance,
             )
             if interrupts:
                 for intr in interrupts:
@@ -267,6 +273,12 @@ def create_app(
                         ),
                         "findings": result.get("findings", []),
                         "enriched_findings": result.get("enriched_findings", []),
+                        "needs_review_findings": result.get("needs_review_findings", []),
+                        "reachability_buckets": result.get("reachability_buckets", {}),
+                        "staleness_warnings": result.get("staleness_warnings", []),
+                        "fail_closed": result.get("fail_closed", False),
+                        "triage_summary": result.get("triage_summary", {}),
+                        "triage_markdown": result.get("triage_markdown", ""),
                         "applied_actions": result.get("applied_actions", []),
                     },
                 )

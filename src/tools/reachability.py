@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -219,3 +220,168 @@ def enrich_findings_with_kev_epss(
             item["reachability_kind"] = "none"
         enriched.append(item)
     return enriched
+
+
+def analyze_grype_findings_reachability(
+    bom: Mapping[str, Any],
+    grype_findings: Sequence[Mapping[str, Any]],
+    source_root: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Join normalized Grype findings against CycloneDX dependencies and optional AST analysis."""
+    all_pkg_paths: dict[str, list[str]] = {}
+    all_signals: list[str] = []
+    if source_root:
+        root = Path(source_root).resolve()
+        if root.exists() and root.is_dir():
+            for py_file in sorted(root.rglob("*.py")):
+                if any(part in _SKIP_DIRS for part in py_file.parts):
+                    continue
+                resolved_file = py_file.resolve()
+                if not resolved_file.is_relative_to(root) or not resolved_file.is_file():
+                    continue
+                file_paths, file_signals = _scan_python_file(resolved_file, root)
+                for pkg, paths in file_paths.items():
+                    all_pkg_paths.setdefault(pkg, []).extend(paths)
+                all_signals.extend(file_signals)
+
+    components_by_ref, _ = _extract_components_and_vulns(bom)
+    dep_graph = build_dependency_graph(bom)
+
+    ref_by_purl: dict[str, str] = {}
+    ref_by_name: dict[str, str] = {}
+    imported_refs: set[str] = set()
+    for ref, comp in components_by_ref.items():
+        purl = str(comp.get("purl") or "")
+        if purl:
+            ref_by_purl[purl] = ref
+        comp_name = _normalize_pkg(str(comp.get("name") or ref))
+        ref_by_name[comp_name] = ref
+        if comp_name in all_pkg_paths:
+            imported_refs.add(ref)
+
+    results: list[dict[str, Any]] = []
+    for gf in grype_findings:
+        pkg_name = str(gf.get("package") or "")
+        purl = str(gf.get("purl") or "")
+        norm_pkg = _normalize_pkg(pkg_name)
+        ref = ref_by_purl.get(purl) or ref_by_name.get(norm_pkg) or norm_pkg
+
+        direct_paths = list(all_pkg_paths.get(norm_pkg, []))
+        transitive_paths: list[str] = []
+        if imported_refs and dep_graph:
+            for dep_chain in find_dependency_paths(dep_graph, imported_refs, ref):
+                ancestor_ref = dep_chain[0]
+                ancestor_comp = components_by_ref.get(ancestor_ref, {})
+                ancestor_pkg = _normalize_pkg(str(ancestor_comp.get("name") or ancestor_ref))
+                anchor = (
+                    all_pkg_paths[ancestor_pkg][0]
+                    if all_pkg_paths.get(ancestor_pkg)
+                    else ancestor_ref
+                )
+                transitive_paths.append(f"transitive:{'->'.join(dep_chain)} ({anchor})")
+
+        call_paths = direct_paths + transitive_paths
+        if transitive_paths and not direct_paths:
+            reachability_kind = "indirect"
+        elif direct_paths:
+            reachability_kind = "direct"
+        else:
+            reachability_kind = "none"
+
+        results.append(
+            {
+                "package": pkg_name,
+                "version": str(gf.get("version") or ""),
+                "purl": purl,
+                "cve_id": str(gf.get("cve_id") or ""),
+                "vex_status": "under_investigation",
+                "reachable": bool(call_paths),
+                "call_paths": call_paths,
+                "malicious_signals": list(all_signals),
+                "severity": str(gf.get("severity") or "unknown").lower(),
+                "fix_state": str(gf.get("fix_state") or "unknown"),
+                "datasource": str(gf.get("datasource") or ""),
+                "match_confidence": str(gf.get("match_confidence") or "unknown"),
+                "needs_review": bool(gf.get("needs_review", False)),
+                "review_reasons": list(gf.get("review_reasons", [])),
+                "reachability_kind": reachability_kind,
+            }
+        )
+    return results
+
+
+def classify_reachability_buckets(
+    findings: Sequence[Mapping[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Separate findings into reachable_critical_high, transitive_only, unreferenced_or_inert."""
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "reachable_critical_high": [],
+        "transitive_only": [],
+        "unreferenced_or_inert": [],
+        "reachable_other": [],
+    }
+    for finding in findings:
+        item = dict(finding)
+        reachable = bool(item.get("reachable", False))
+        kind = str(item.get("reachability_kind") or "")
+        severity = str(item.get("severity") or "unknown").lower()
+        call_paths = item.get("call_paths", [])
+        if not kind and call_paths:
+            if any(str(p).startswith("transitive:") for p in call_paths) and not any(
+                not str(p).startswith("transitive:") for p in call_paths
+            ):
+                kind = "indirect"
+            else:
+                kind = "direct"
+
+        if not reachable:
+            buckets["unreferenced_or_inert"].append(item)
+        elif kind == "indirect":
+            buckets["transitive_only"].append(item)
+        elif severity in {"critical", "high"}:
+            buckets["reachable_critical_high"].append(item)
+        else:
+            buckets["reachable_other"].append(item)
+    return buckets
+
+
+def validate_vex_waiver(
+    waiver: Mapping[str, Any] | None,
+    *,
+    allowed_doc_ids: set[str] | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, list[str]]:
+    """Enforce owner, reason, expires_at, justification, and grounded doc_id on VEX waivers."""
+    if not isinstance(waiver, Mapping):
+        return False, ["missing_waiver_metadata"]
+
+    reasons: list[str] = []
+    for field in ("owner", "reason", "justification", "doc_id"):
+        value = waiver.get(field)
+        if not isinstance(value, str) or not value.strip():
+            reasons.append(f"missing_{field}")
+
+    doc_id = str(waiver.get("doc_id") or "").strip()
+    if doc_id and allowed_doc_ids is not None and doc_id not in allowed_doc_ids:
+        reasons.append("ungrounded_doc_id")
+
+    raw_expires = waiver.get("expires_at")
+    if not isinstance(raw_expires, str) or not raw_expires.strip():
+        reasons.append("missing_expires_at")
+    else:
+        text = raw_expires.strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            expires_dt = datetime.fromisoformat(text)
+            if expires_dt.tzinfo is None:
+                expires_dt = expires_dt.replace(tzinfo=UTC)
+            current = now if now is not None else datetime.now(UTC)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=UTC)
+            if expires_dt <= current:
+                reasons.append("expired_waiver")
+        except ValueError:
+            reasons.append("invalid_expires_at")
+
+    return (len(reasons) == 0), reasons
